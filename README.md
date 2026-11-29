@@ -27,7 +27,7 @@ The database is the path of the file (it's created if it doesn't exist), or
 |----------------------|------------------|------------------------------------------------------|
 | `bigint`             | `false`          | A `BIGINT` column is a `bigint` (see [Columns](#columns)) |
 | `lockTimeout`        | `5000`           | How long (in milliseconds) a `SERIALIZABLE` statement or transaction waits for the other connections to the file, before `40001` (`0` fails straight away, see [API](#api)) |
-| `isolationLevel`     | `"SERIALIZABLE"` | The isolation level of a statement outside of a transaction (see [Transactions](#transactions)) |
+| `isolationLevel`     | `"SERIALIZABLE"` | The isolation level of a statement outside of a transaction, and of `db.begin()` (see [Transactions](#transactions)) |
 | `createIndexTimeout` | `60000`          | How long (in milliseconds) `CREATE INDEX` waits for the transactions that changed the table, before `55P03` |
 | `cacheSize`          | `2000`           | The number of pages of the file that are kept in memory |
 | `pageSize`           | `4096`           | The size of a page (17 to 65535 octets), only for `:memory:` and a new file |
@@ -202,8 +202,9 @@ a `TypeError` (rather than being committed one at a time), and so does
 `db.transaction(fn)` when `fn` returns.
 
 `db.begin(options)` and `db.transaction(fn, options)` take `readOnly` (`false`
-by default) and `isolationLevel` (`"READ COMMITTED"` by default, or
-`"READ UNCOMMITTED"`, `"REPEATABLE READ"` or `"SERIALIZABLE"`). The names are
+by default) and `isolationLevel` (the connection's `isolationLevel`, or
+`"READ COMMITTED"` without one, or `"READ UNCOMMITTED"`, `"REPEATABLE READ"` or
+`"SERIALIZABLE"`). The names are
 case sensitive, so `'serializable'` is a `RangeError`:
 
 ```js
@@ -218,7 +219,12 @@ vsql runs `READ UNCOMMITTED` (which must be `readOnly`) as `READ COMMITTED`, and
 `lockTimeout`) for the other connections to the file, while a `READ COMMITTED`
 one doesn't wait, and fails with `40001` if another transaction changed the same
 rows. Since a wait blocks the event loop (see [API](#api)), the default for
-`db.begin()` is `READ COMMITTED` instead of vsql's `SERIALIZABLE`.
+`db.begin()` is `READ COMMITTED` instead of vsql's `SERIALIZABLE`, unless the
+connection has an `isolationLevel`.
+
+vsql has a bug ([vsql#1947](https://github.com/elliotchance/vsql/issues/1947))
+where connecting to a new file (or `:memory:`) with an `isolationLevel` of
+`"READ UNCOMMITTED"` fails with `08001`, so the file must already exist.
 
 ## Parameters
 

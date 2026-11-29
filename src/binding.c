@@ -725,10 +725,10 @@ static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value a
     if (column_size == 0) {
       column_size = length == 0 ? 1 : (int32_t)length;
     }
-    // libvsql needs a pointer even for no octets.
+    // libvsql rejects a length of 0, so no octets are one NUL with SQL_NTS.
     pointer = length == 0 ? (SQLPOINTER)"" : data;
-    buffer_length = (SQLINTEGER)length;
-    p->ind = (SQLINTEGER)length;
+    buffer_length = length == 0 ? 1 : (SQLINTEGER)length;
+    p->ind = length == 0 ? SQL_NTS : (SQLINTEGER)length;
   } else {
     size_t length;
     p->s = get_string(env, fields[4], &length);

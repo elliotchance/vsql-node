@@ -42,8 +42,9 @@ export interface ConnectOptions {
    */
   createIndexTimeout?: number;
   /**
-   * The isolation level of a statement outside of a transaction (begin and
-   * transaction are READ COMMITTED by default). SERIALIZABLE by default.
+   * The isolation level of a statement outside of a transaction, and of begin
+   * and transaction (which are READ COMMITTED without it). SERIALIZABLE by
+   * default.
    */
   isolationLevel?: IsolationLevel;
   /** The number of pages of the file that are kept in memory. 2000 by default. */
@@ -108,8 +109,9 @@ export interface TransactionOptions {
   /** A READ ONLY transaction (it's READ WRITE by default). */
   readOnly?: boolean;
   /**
-   * "READ COMMITTED" by default (vsql's default is SERIALIZABLE, which waits
-   * for other connections and blocks the event loop while it does). vsql runs
+   * The connection's isolationLevel by default, or "READ COMMITTED" without
+   * one (vsql's default is SERIALIZABLE, which waits for other connections and
+   * blocks the event loop while it does). vsql runs
    * REPEATABLE READ as SERIALIZABLE, and READ UNCOMMITTED (which must be
    * readOnly) as READ COMMITTED.
    */

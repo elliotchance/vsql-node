@@ -6,6 +6,10 @@
 //
 // The functions are synchronous: libvsql runs on the thread that called it.
 //
+// createFunction and createVirtualTable register JavaScript functions as
+// custom functions and virtual tables (see callback), which libvsql calls on
+// the same thread while a statement runs.
+//
 // When a routine fails, the error is made by the function given to
 // setErrorFactory, from the SQLSTATE, message and other fields (see
 // diag_fields) of the first diagnostic record, with the other records as
@@ -31,10 +35,25 @@
 // The largest integer that a number can hold exactly (2^53 - 1).
 #define MAX_SAFE_INTEGER 9007199254740991LL
 
+// A callback is a custom function or virtual table that's registered on a
+// connection (by createFunction or createVirtualTable) until it's
+// disconnected, which is when it's freed. fn is the JavaScript function that's
+// called (see lib/connection.js), and kinds is how each argument of a custom
+// function is read (see fetch).
+typedef struct callback {
+  napi_env env;
+  napi_ref fn;
+  SQLINTEGER dbc;
+  char *kinds;
+  size_t nkinds;
+  struct callback *next;
+} callback;
+
 // The data of each instance of the addon (one for each thread that loads it).
 typedef struct {
   napi_ref error_factory;
   napi_ref warn;
+  callback *callbacks;
 } instance;
 
 // throw_napi_error throws an error for the Node-API call that just failed, unless
@@ -429,6 +448,26 @@ static napi_value free_handle(napi_env env, napi_callback_info info) {
   return undefined(env);
 }
 
+static void free_callback(napi_env env, callback *cb) {
+  napi_delete_reference(env, cb->fn);
+  free(cb->kinds);
+  free(cb);
+}
+
+// free_callbacks frees the callbacks of a connection, or all of them if dbc is
+// SQL_NULL_HANDLE.
+static void free_callbacks(napi_env env, instance *inst, SQLINTEGER dbc) {
+  for (callback **next = &inst->callbacks; *next != NULL;) {
+    callback *cb = *next;
+    if (dbc == SQL_NULL_HANDLE || cb->dbc == dbc) {
+      *next = cb->next;
+      free_callback(env, cb);
+    } else {
+      next = &cb->next;
+    }
+  }
+}
+
 // connect(dbc, name)
 static napi_value connect(napi_env env, napi_callback_info info) {
   ARGS(2);
@@ -453,6 +492,13 @@ static napi_value disconnect(napi_env env, napi_callback_info info) {
   NAPI_CALL(napi_get_value_int32(env, argv[0], &dbc));
 
   CHECK(SQL_HANDLE_DBC, dbc, SQLDisconnect(dbc));
+
+  // The connection's custom functions and virtual tables can't be called
+  // anymore.
+  instance *inst = NULL;
+  if (napi_get_instance_data(env, (void **)&inst) == napi_ok) {
+    free_callbacks(env, inst, dbc);
+  }
   return undefined(env);
 }
 
@@ -637,12 +683,17 @@ static napi_value prepare(napi_env env, napi_callback_info info) {
   return undefined(env);
 }
 
-// A parameter's value, which must stay allocated until SQLExecute has read it.
+// A parameter's value (see get_param), which must stay allocated until
+// SQLExecute has read it. It's also the result of a custom function, or the
+// value of a column of a virtual table.
 typedef struct {
   SQLBIGINT i;
   SQLDOUBLE d;
   char *s;
   SQLINTEGER ind;
+  int32_t value_type, parameter_type, column_size, decimal_digits;
+  SQLPOINTER pointer;
+  SQLINTEGER buffer_length;
 } param;
 
 // characters is the number of characters (code points) in UTF-8.
@@ -658,12 +709,13 @@ static SQLINTEGER characters(const char *s, size_t length) {
   return n;
 }
 
-// bind_param binds one parameter, an array of [valueType, parameterType,
-// columnSize, decimalDigits, value], where the value is null, a number or
-// bigint (SQL_BIGINT), a number (SQL_DOUBLE), a string (SQL_CHAR) or a
-// Uint8Array (SQL_BINARY). A columnSize of 0 for a string is its number of
-// characters (at least 1), and for a Uint8Array its number of octets.
-static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value array, param *p) {
+// get_param reads a parameter, an array of [valueType, parameterType,
+// columnSize, decimalDigits, value] (from toParam in lib/convert.js), where the
+// value is null, a number or bigint (SQL_BIGINT), a number (SQL_DOUBLE), a
+// string (SQL_CHAR) or a Uint8Array (SQL_BINARY). A columnSize of 0 for a
+// string is its number of characters (at least 1), and for a Uint8Array its
+// number of octets. p must be zeroed, and p->s freed afterwards.
+static int get_param(napi_env env, napi_value array, param *p) {
   napi_value fields[5];
   for (uint32_t i = 0; i < 5; i++) {
     if (napi_get_element(env, array, i, &fields[i]) != napi_ok) {
@@ -672,11 +724,10 @@ static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value a
     }
   }
 
-  int32_t value_type, parameter_type, column_size, decimal_digits;
-  if (napi_get_value_int32(env, fields[0], &value_type) != napi_ok ||
-      napi_get_value_int32(env, fields[1], &parameter_type) != napi_ok ||
-      napi_get_value_int32(env, fields[2], &column_size) != napi_ok ||
-      napi_get_value_int32(env, fields[3], &decimal_digits) != napi_ok) {
+  if (napi_get_value_int32(env, fields[0], &p->value_type) != napi_ok ||
+      napi_get_value_int32(env, fields[1], &p->parameter_type) != napi_ok ||
+      napi_get_value_int32(env, fields[2], &p->column_size) != napi_ok ||
+      napi_get_value_int32(env, fields[3], &p->decimal_digits) != napi_ok) {
     throw_napi_error(env);
     return -1;
   }
@@ -687,11 +738,9 @@ static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value a
     return -1;
   }
 
-  SQLPOINTER pointer = NULL;
-  SQLINTEGER buffer_length = 0;
   if (type == napi_null || type == napi_undefined) {
     p->ind = SQL_NULL_DATA;
-  } else if (value_type == SQL_BIGINT) {
+  } else if (p->value_type == SQL_BIGINT) {
     if (type == napi_bigint) {
       bool lossless;
       if (napi_get_value_bigint_int64(env, fields[4], &p->i, &lossless) != napi_ok) {
@@ -702,18 +751,19 @@ static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value a
       throw_napi_error(env);
       return -1;
     }
-    pointer = &p->i;
-    buffer_length = sizeof(SQLBIGINT);
-  } else if (value_type == SQL_DOUBLE) {
+    p->pointer = &p->i;
+    p->buffer_length = sizeof(SQLBIGINT);
+  } else if (p->value_type == SQL_DOUBLE) {
     if (napi_get_value_double(env, fields[4], &p->d) != napi_ok) {
       throw_napi_error(env);
       return -1;
     }
-    pointer = &p->d;
-    buffer_length = sizeof(SQLDOUBLE);
-  } else if (value_type == SQL_BINARY) {
-    // The octets are only read while SQLExecute runs, when no JavaScript can
-    // run, so they don't need to be copied.
+    p->pointer = &p->d;
+    p->buffer_length = sizeof(SQLDOUBLE);
+  } else if (p->value_type == SQL_BINARY) {
+    // The octets are only read while SQLExecute (or VSQLSetResult or
+    // VSQLSetColumn) runs, when no JavaScript can run, so they don't need to be
+    // copied.
     napi_typedarray_type array_type;
     size_t length;
     void *data;
@@ -722,12 +772,12 @@ static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value a
       throw_napi_error(env);
       return -1;
     }
-    if (column_size == 0) {
-      column_size = length == 0 ? 1 : (int32_t)length;
+    if (p->column_size == 0) {
+      p->column_size = length == 0 ? 1 : (int32_t)length;
     }
     // libvsql rejects a length of 0, so no octets are one NUL with SQL_NTS.
-    pointer = length == 0 ? (SQLPOINTER)"" : data;
-    buffer_length = length == 0 ? 1 : (SQLINTEGER)length;
+    p->pointer = length == 0 ? (SQLPOINTER)"" : data;
+    p->buffer_length = length == 0 ? 1 : (SQLINTEGER)length;
     p->ind = length == 0 ? SQL_NTS : (SQLINTEGER)length;
   } else {
     size_t length;
@@ -735,23 +785,33 @@ static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value a
     if (p->s == NULL) {
       return -1;
     }
-    if (column_size == 0) {
-      column_size = characters(p->s, length);
-      if (column_size == 0) {
-        column_size = 1;
+    if (p->column_size == 0) {
+      p->column_size = characters(p->s, length);
+      if (p->column_size == 0) {
+        p->column_size = 1;
       }
     }
-    pointer = p->s;
-    buffer_length = (SQLINTEGER)length + 1;
+    p->pointer = p->s;
+    p->buffer_length = (SQLINTEGER)length + 1;
     // A length of 0 isn't a valid length for a character string, so an empty
     // string is given as a null-terminated string instead.
     p->ind = length == 0 ? SQL_NTS : (SQLINTEGER)length;
   }
 
+  return 0;
+}
+
+// bind_param binds one parameter (see get_param).
+static int bind_param(napi_env env, SQLINTEGER stmt, SQLSMALLINT n, napi_value array, param *p) {
+  if (get_param(env, array, p) < 0) {
+    return -1;
+  }
+
   return check(env,
-               SQLBindParameter(stmt, n, SQL_PARAM_MODE_IN, (SQLSMALLINT)value_type,
-                                (SQLSMALLINT)parameter_type, column_size,
-                                (SQLSMALLINT)decimal_digits, pointer, buffer_length, &p->ind),
+               SQLBindParameter(stmt, n, SQL_PARAM_MODE_IN, (SQLSMALLINT)p->value_type,
+                                (SQLSMALLINT)p->parameter_type, p->column_size,
+                                (SQLSMALLINT)p->decimal_digits, p->pointer, p->buffer_length,
+                                &p->ind),
                SQL_HANDLE_STMT, stmt);
 }
 
@@ -879,17 +939,41 @@ static napi_value close_cursor(napi_env env, napi_callback_info info) {
   return undefined(env);
 }
 
-// get_chars reads a column as SQL_CHAR into a string, or null. A string that
+// A reader reads a value with SQLGetData (a column of the current row of a
+// statement) or VSQLGetArgument (an argument of a custom function, which has no
+// diagnostics, so its handle type is 0), which take the same arguments. When a
+// value doesn't fit, SQLGetData reads the rest of it the next time, but
+// VSQLGetArgument reads all of it again (whole is 1).
+typedef struct {
+  SQLRETURN (*get)(SQLINTEGER handle, SQLSMALLINT n, SQLSMALLINT type, SQLPOINTER value,
+                   SQLINTEGER length, SQLINTEGER *ind);
+  SQLSMALLINT handle_type;
+  SQLINTEGER handle;
+  int whole;
+} reader;
+
+static SQLRETURN get_data(SQLINTEGER stmt, SQLSMALLINT n, SQLSMALLINT type, SQLPOINTER value,
+                          SQLINTEGER length, SQLINTEGER *ind) {
+  return SQLGetData(stmt, n, type, value, length, ind);
+}
+
+static SQLRETURN get_argument(SQLINTEGER call, SQLSMALLINT n, SQLSMALLINT type, SQLPOINTER value,
+                              SQLINTEGER length, SQLINTEGER *ind) {
+  return VSQLGetArgument(call, n, type, value, length, ind);
+}
+
+// get_chars reads a value as SQL_CHAR into a string, or null. A string that
 // doesn't fit in the buffer is read in pieces, into a buffer that's the size of
-// the rest of it.
-static napi_value get_chars(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
+// the rest of it (or read again into a buffer that's the size of all of it, see
+// reader).
+static napi_value get_chars(napi_env env, const reader *r, SQLSMALLINT n) {
   char small[256];
   char *buf = small, *large = NULL;
   SQLINTEGER size = sizeof(small), ind = 0;
   size_t length = 0;
   for (;;) {
-    SQLRETURN rc = SQLGetData(stmt, n, SQL_CHAR, buf + length, size - (SQLINTEGER)length, &ind);
-    if (check_warn(env, rc, SQL_HANDLE_STMT, stmt, 0) < 0) {
+    SQLRETURN rc = r->get(r->handle, n, SQL_CHAR, buf + length, size - (SQLINTEGER)length, &ind);
+    if (check_warn(env, rc, r->handle_type, r->handle, 0) < 0) {
       free(large);
       return NULL;
     }
@@ -904,7 +988,7 @@ static napi_value get_chars(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
     // of it and the null terminator. The size of the piece comes from the size
     // of the buffer, not strlen, because the string can contain U+0000.
     if (rc == SQL_SUCCESS_WITH_INFO && ind >= size - (SQLINTEGER)length) {
-      size_t piece = (size_t)size - length - 1;
+      size_t piece = r->whole ? 0 : (size_t)size - length - 1;
       size_t new_size = length + piece + (size_t)ind + 1;
       char *grown = malloc(new_size);
       if (grown == NULL) {
@@ -928,17 +1012,17 @@ static napi_value get_chars(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
   }
 }
 
-// get_octets reads a column as SQL_BINARY into a Buffer, or null. Like
+// get_octets reads a value as SQL_BINARY into a Buffer, or null. Like
 // get_chars, a value that doesn't fit is read in pieces.
-static napi_value get_octets(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
+static napi_value get_octets(napi_env env, const reader *r, SQLSMALLINT n) {
   char small[256];
   char *buf = small, *large = NULL;
   SQLINTEGER size = sizeof(small), ind = 0;
   size_t length = 0;
   for (;;) {
     SQLRETURN rc =
-        SQLGetData(stmt, n, SQL_BINARY, buf + length, size - (SQLINTEGER)length, &ind);
-    if (check_warn(env, rc, SQL_HANDLE_STMT, stmt, 0) < 0) {
+        r->get(r->handle, n, SQL_BINARY, buf + length, size - (SQLINTEGER)length, &ind);
+    if (check_warn(env, rc, r->handle_type, r->handle, 0) < 0) {
       free(large);
       return NULL;
     }
@@ -952,6 +1036,7 @@ static napi_value get_octets(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
     // The rest of the value (ind) didn't fit, so the buffer is full.
     SQLINTEGER room = size - (SQLINTEGER)length;
     if (rc == SQL_SUCCESS_WITH_INFO && ind > room) {
+      size_t piece = r->whole ? 0 : (size_t)room;
       size_t new_size = length + (size_t)ind;
       char *grown = malloc(new_size);
       if (grown == NULL) {
@@ -959,10 +1044,10 @@ static napi_value get_octets(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
       }
-      memcpy(grown, buf, length + room);
+      memcpy(grown, buf, length + piece);
       free(large);
       buf = large = grown;
-      length += room;
+      length += piece;
       size = (SQLINTEGER)new_size;
       continue;
     }
@@ -975,8 +1060,8 @@ static napi_value get_octets(napi_env env, SQLINTEGER stmt, SQLSMALLINT n) {
   }
 }
 
-// get_value reads a column of the current row (see fetch for the kinds).
-static napi_value get_value(napi_env env, SQLINTEGER stmt, SQLSMALLINT column, char kind) {
+// get_value reads a value (see fetch for the kinds).
+static napi_value get_value(napi_env env, const reader *r, SQLSMALLINT n, char kind) {
   SQLINTEGER ind = 0;
   napi_value result;
   switch (kind) {
@@ -984,7 +1069,7 @@ static napi_value get_value(napi_env env, SQLINTEGER stmt, SQLSMALLINT column, c
   case 'I':
   case 'b': {
     SQLBIGINT v = 0;
-    CHECK(SQL_HANDLE_STMT, stmt, SQLGetData(stmt, column, SQL_BIGINT, &v, sizeof(v), &ind));
+    CHECK(r->handle_type, r->handle, r->get(r->handle, n, SQL_BIGINT, &v, sizeof(v), &ind));
     if (ind == SQL_NULL_DATA) {
       break;
     }
@@ -1002,7 +1087,7 @@ static napi_value get_value(napi_env env, SQLINTEGER stmt, SQLSMALLINT column, c
   }
   case 'd': {
     SQLDOUBLE v = 0;
-    CHECK(SQL_HANDLE_STMT, stmt, SQLGetData(stmt, column, SQL_DOUBLE, &v, sizeof(v), &ind));
+    CHECK(r->handle_type, r->handle, r->get(r->handle, n, SQL_DOUBLE, &v, sizeof(v), &ind));
     if (ind == SQL_NULL_DATA) {
       break;
     }
@@ -1010,7 +1095,7 @@ static napi_value get_value(napi_env env, SQLINTEGER stmt, SQLSMALLINT column, c
   }
   case 'r': {
     SQLREAL v = 0;
-    CHECK(SQL_HANDLE_STMT, stmt, SQLGetData(stmt, column, SQL_REAL, &v, sizeof(v), &ind));
+    CHECK(r->handle_type, r->handle, r->get(r->handle, n, SQL_REAL, &v, sizeof(v), &ind));
     if (ind == SQL_NULL_DATA) {
       break;
     }
@@ -1019,7 +1104,7 @@ static napi_value get_value(napi_env env, SQLINTEGER stmt, SQLSMALLINT column, c
   case 'o': {
     // TRUE or FALSE.
     char v[6] = {0};
-    CHECK(SQL_HANDLE_STMT, stmt, SQLGetData(stmt, column, SQL_CHAR, v, sizeof(v), &ind));
+    CHECK(r->handle_type, r->handle, r->get(r->handle, n, SQL_CHAR, v, sizeof(v), &ind));
     if (ind == SQL_NULL_DATA) {
       break;
     }
@@ -1027,9 +1112,9 @@ static napi_value get_value(napi_env env, SQLINTEGER stmt, SQLSMALLINT column, c
     return result;
   }
   case 'x':
-    return get_octets(env, stmt, column);
+    return get_octets(env, r, n);
   default:
-    return get_chars(env, stmt, column);
+    return get_chars(env, r, n);
   }
 
   NAPI_CALL(napi_get_null(env, &result));
@@ -1041,6 +1126,7 @@ static napi_value fetch_rows(napi_env env, SQLINTEGER stmt, const char *kinds, s
                              int32_t max) {
   napi_value rows;
   NAPI_CALL(napi_create_array(env, &rows));
+  reader columns = {get_data, SQL_HANDLE_STMT, stmt, 0};
   for (uint32_t r = 0; max == 0 || r < (uint32_t)max; r++) {
     SQLRETURN rc = SQLFetch(stmt);
     if (rc == SQL_NO_DATA) {
@@ -1051,7 +1137,7 @@ static napi_value fetch_rows(napi_env env, SQLINTEGER stmt, const char *kinds, s
     napi_value row;
     NAPI_CALL(napi_create_array_with_length(env, n, &row));
     for (size_t i = 0; i < n; i++) {
-      napi_value value = get_value(env, stmt, (SQLSMALLINT)(i + 1), kinds[i]);
+      napi_value value = get_value(env, &columns, (SQLSMALLINT)(i + 1), kinds[i]);
       if (value == NULL) {
         return NULL;
       }
@@ -1102,8 +1188,258 @@ static napi_value fetch(napi_env env, napi_callback_info info) {
   return rows;
 }
 
+// new_callback makes a callback for a connection, which calls fn. kinds is a
+// string (for a custom function), or NULL. It returns NULL (and throws) if it
+// can't be made.
+static callback *new_callback(napi_env env, SQLINTEGER dbc, napi_value fn, napi_value kinds) {
+  callback *cb = calloc(1, sizeof(callback));
+  if (cb == NULL) {
+    napi_throw_error(env, NULL, "out of memory");
+    return NULL;
+  }
+  cb->env = env;
+  cb->dbc = dbc;
+  if (kinds != NULL && (cb->kinds = get_string(env, kinds, &cb->nkinds)) == NULL) {
+    free(cb);
+    return NULL;
+  }
+  if (napi_create_reference(env, fn, 1, &cb->fn) != napi_ok) {
+    throw_napi_error(env);
+    free(cb->kinds);
+    free(cb);
+    return NULL;
+  }
+
+  return cb;
+}
+
+// add_callback keeps a callback once the routine that registered it (which
+// returned rc) has succeeded, so that it's freed when its connection is
+// disconnected. Otherwise, it's freed and the error is thrown.
+static napi_value add_callback(napi_env env, instance *inst, callback *cb, SQLRETURN rc) {
+  if (check(env, rc, SQL_HANDLE_DBC, cb->dbc) < 0) {
+    free_callback(env, cb);
+    return NULL;
+  }
+  cb->next = inst->callbacks;
+  inst->callbacks = cb;
+
+  return undefined(env);
+}
+
+// call_js calls the JavaScript function of a callback. It returns NULL if
+// that fails.
+static napi_value call_js(napi_env env, callback *cb, size_t argc, napi_value *argv) {
+  napi_value fn, global, result;
+  NAPI_CALL(napi_get_reference_value(env, cb->fn, &fn));
+  NAPI_CALL(napi_get_global(env, &global));
+  NAPI_CALL(napi_call_function(env, global, fn, argc, argv, &result));
+  return result;
+}
+
+// set_error raises the exception condition from a string that the JavaScript
+// function returned instead of a value, which is the SQLSTATE then the
+// message. Call is a VSQLHFUNC or a VSQLHTABLE. It always returns SQL_ERROR.
+static SQLRETURN set_error(napi_env env, SQLINTEGER call, napi_value error) {
+  size_t length;
+  char *s = get_string(env, error, &length);
+  if (s == NULL) {
+    return SQL_ERROR;
+  }
+
+  char sqlstate[6] = {0};
+  memcpy(sqlstate, s, length < 5 ? length : 5);
+  VSQLSetError(call, (SQLCHAR *)sqlstate, (SQLCHAR *)(length < 5 ? "" : s + 5), SQL_NTS);
+  free(s);
+  return SQL_ERROR;
+}
+
+// is_string is 1 if a value is a string, 0 if it isn't, or -1 if that can't
+// be known.
+static int is_string(napi_env env, napi_value value) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok) {
+    return -1;
+  }
+
+  return type == napi_string;
+}
+
+// finish ends a call of a callback. An exception that's still pending (from a
+// Node-API call that failed) is cleared, since it can't be thrown into
+// libvsql. The statement fails with 38000 (external routine exception) instead,
+// or the exception condition of a VSQL routine that failed.
+static SQLRETURN finish(napi_env env, napi_handle_scope scope, SQLRETURN rc) {
+  bool pending = false;
+  napi_value exception;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_get_and_clear_last_exception(env, &exception);
+  }
+  napi_close_handle_scope(env, scope);
+  return rc;
+}
+
+// read_arguments reads the arguments of a custom function into an array, or
+// returns NULL.
+static napi_value read_arguments(napi_env env, callback *cb, VSQLHFUNC call, SQLSMALLINT n) {
+  napi_value args;
+  NAPI_CALL(napi_create_array_with_length(env, (size_t)n, &args));
+  reader r = {get_argument, 0, call, 1};
+  for (SQLSMALLINT i = 0; i < n; i++) {
+    // Each argument has a kind, unless the CREATE FUNCTION was split differently.
+    char kind = (size_t)i < cb->nkinds ? cb->kinds[i] : 's';
+    napi_value value = get_value(env, &r, (SQLSMALLINT)(i + 1), kind);
+    if (value == NULL) {
+      return NULL;
+    }
+    NAPI_CALL(napi_set_element(env, args, (uint32_t)i, value));
+  }
+
+  return args;
+}
+
+// call_function is the C function of every custom function (a VSQLFUNCTION).
+// It calls the JavaScript function with an array of the arguments, which
+// returns the result (see get_param), or a string for an error (see set_error).
+static SQLRETURN call_function(VSQLHFUNC call, SQLSMALLINT n, SQLPOINTER user_data) {
+  callback *cb = user_data;
+  napi_env env = cb->env;
+  napi_handle_scope scope;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    return SQL_ERROR;
+  }
+
+  napi_value args = read_arguments(env, cb, call, n);
+  napi_value result = args == NULL ? NULL : call_js(env, cb, 1, &args);
+  int string = result == NULL ? -1 : is_string(env, result);
+  if (string < 0) {
+    return finish(env, scope, SQL_ERROR);
+  }
+  if (string) {
+    return finish(env, scope, set_error(env, call, result));
+  }
+
+  param p = {0};
+  SQLRETURN rc = SQL_ERROR;
+  if (get_param(env, result, &p) == 0) {
+    rc = VSQLSetResult(call, (SQLSMALLINT)p.value_type, p.pointer, p.ind);
+  }
+  free(p.s);
+  return finish(env, scope, rc);
+}
+
+// add_rows adds rows to a virtual table, each an array of the values of its
+// columns (see get_param), and ends the read.
+static SQLRETURN add_rows(napi_env env, VSQLHTABLE table, napi_value rows) {
+  uint32_t n, columns;
+  if (napi_get_array_length(env, rows, &n) != napi_ok) {
+    return SQL_ERROR;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    napi_value row;
+    if (napi_get_element(env, rows, i, &row) != napi_ok ||
+        napi_get_array_length(env, row, &columns) != napi_ok) {
+      return SQL_ERROR;
+    }
+    for (uint32_t j = 0; j < columns; j++) {
+      napi_value value;
+      param p = {0};
+      if (napi_get_element(env, row, j, &value) != napi_ok || get_param(env, value, &p) < 0) {
+        free(p.s);
+        return SQL_ERROR;
+      }
+      SQLRETURN rc =
+          VSQLSetColumn(table, (SQLSMALLINT)(j + 1), (SQLSMALLINT)p.value_type, p.pointer, p.ind);
+      free(p.s);
+      if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO) {
+        return SQL_ERROR;
+      }
+    }
+    if (VSQLAddRow(table) != SQL_SUCCESS) {
+      return SQL_ERROR;
+    }
+  }
+
+  return VSQLEndTable(table);
+}
+
+// read_table is the C function of every virtual table (a VSQLTABLEFUNCTION).
+// It calls the JavaScript function, which returns all of the rows (see
+// add_rows), or a string for an error (see set_error), so there's only ever
+// one batch.
+static SQLRETURN read_table(VSQLHTABLE table, SQLINTEGER batch, SQLPOINTER user_data) {
+  (void)batch;
+  callback *cb = user_data;
+  napi_env env = cb->env;
+  napi_handle_scope scope;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    return SQL_ERROR;
+  }
+
+  napi_value result = call_js(env, cb, 0, NULL);
+  int string = result == NULL ? -1 : is_string(env, result);
+  if (string < 0) {
+    return finish(env, scope, SQL_ERROR);
+  }
+  if (string) {
+    return finish(env, scope, set_error(env, table, result));
+  }
+
+  return finish(env, scope, add_rows(env, table, result));
+}
+
+// createFunction(dbc, sql, kinds, fn) registers a custom function, where
+// kinds is how each argument is read (see fetch), and fn is called with an
+// array of them (see call_function).
+static napi_value create_function(napi_env env, napi_callback_info info) {
+  ARGS(4);
+  int32_t dbc;
+  instance *inst = NULL;
+  NAPI_CALL(napi_get_value_int32(env, argv[0], &dbc));
+  NAPI_CALL(napi_get_instance_data(env, (void **)&inst));
+  size_t length;
+  char *sql = get_string(env, argv[1], &length);
+  if (sql == NULL) {
+    return NULL;
+  }
+  callback *cb = new_callback(env, dbc, argv[3], argv[2]);
+  if (cb == NULL) {
+    free(sql);
+    return NULL;
+  }
+
+  SQLRETURN rc = VSQLCreateFunction(dbc, (SQLCHAR *)sql, SQL_NTS, call_function, cb);
+  free(sql);
+  return add_callback(env, inst, cb, rc);
+}
+
+// createVirtualTable(dbc, createTable, fn) registers a virtual table, where fn
+// returns its rows (see read_table).
+static napi_value create_virtual_table(napi_env env, napi_callback_info info) {
+  ARGS(3);
+  int32_t dbc;
+  instance *inst = NULL;
+  NAPI_CALL(napi_get_value_int32(env, argv[0], &dbc));
+  NAPI_CALL(napi_get_instance_data(env, (void **)&inst));
+  size_t length;
+  char *create_table = get_string(env, argv[1], &length);
+  if (create_table == NULL) {
+    return NULL;
+  }
+  callback *cb = new_callback(env, dbc, argv[2], NULL);
+  if (cb == NULL) {
+    free(create_table);
+    return NULL;
+  }
+
+  SQLRETURN rc = VSQLCreateVirtualTable(dbc, (SQLCHAR *)create_table, SQL_NTS, read_table, cb);
+  free(create_table);
+  return add_callback(env, inst, cb, rc);
+}
+
 static void free_instance(napi_env env, void *data, void *hint) {
   instance *inst = data;
+  free_callbacks(env, inst, SQL_NULL_HANDLE);
   if (inst->error_factory != NULL) {
     napi_delete_reference(env, inst->error_factory);
   }
@@ -1234,6 +1570,8 @@ NAPI_MODULE_INIT() {
       {"describeCol", NULL, describe_col, NULL, NULL, NULL, napi_default, NULL},
       {"closeCursor", NULL, close_cursor, NULL, NULL, NULL, napi_default, NULL},
       {"fetch", NULL, fetch, NULL, NULL, NULL, napi_default, NULL},
+      {"createFunction", NULL, create_function, NULL, NULL, NULL, napi_default, NULL},
+      {"createVirtualTable", NULL, create_virtual_table, NULL, NULL, NULL, napi_default, NULL},
   };
   NAPI_CALL(napi_define_properties(env, exports, sizeof(functions) / sizeof(functions[0]),
                                    functions));

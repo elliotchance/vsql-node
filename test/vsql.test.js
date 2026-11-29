@@ -282,6 +282,7 @@ describe('with a connection to a new in-memory database', () => {
     ['1', TypeError, /must be an array/],
     [[Buffer.from('bytes')], vsql.VsqlError, /restricted data type/],
     [[{}], TypeError, /unsupported type Object/],
+    [[Object.create(null)], TypeError, /unsupported type object/],
     [[Symbol('x')], TypeError, /unsupported type symbol/],
     [[new Date(NaN)], RangeError, /invalid Date/],
     [[new Date('+010000-01-01')], RangeError, /invalid Date/],

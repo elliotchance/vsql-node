@@ -11,7 +11,8 @@
 #
 # Only what's needed to compile libvsql is copied: libvsql.c, which has all of
 # libvsql's C (with the garbage collector) for every OS and architecture in one
-# file, libvsql.h and the licenses. libvsql_flags.gypi is generated from the
+# file, libvsql.h, the licenses, and VSQL_VERSION (the version of vsql that the
+# amalgamation is from, which amalgamations have since vsql v1.8.45). libvsql_flags.gypi is generated from the
 # libraries in vsql.mk, which are the ones that V used to build libvsql on each
 # OS and architecture, and is included by binding.gyp. libvsql.c defines
 # everything else it needs for the OS and architecture itself.
@@ -57,8 +58,10 @@ fi
 
 rm -rf "$out"
 mkdir -p "$out"
-for name in libvsql.c libvsql.h LICENSE LICENSE-V; do
-  cp "$source/$name" "$out/"
+for name in libvsql.c libvsql.h LICENSE LICENSE-V VSQL_VERSION; do
+  if [ -f "$source/$name" ] || [ "$name" != VSQL_VERSION ]; then
+    cp "$source/$name" "$out/"
+  fi
 done
 
 # The libraries for each OS and architecture in vsql.mk (in a block that starts

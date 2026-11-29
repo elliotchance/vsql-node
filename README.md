@@ -58,18 +58,20 @@ Each call is one statement. More than one (`INSERT ...; INSERT ...`) is a
 syntax error (`42601`), although a `;` at the end is allowed. A `--` comment
 is an error (`42000`), so use `/* ... */` instead.
 
-| Connection                      | Statement                 |                                                     |
-|---------------------------------|---------------------------|-----------------------------------------------------|
-| `db.prepare(sql)`               |                           | Prepares a statement                                |
-| `db.run(sql, params)`           | `stmt.run(params)`        | Executes a statement, returns `{ changes }`         |
-| `db.get(sql, params)`           | `stmt.get(params)`        | The first row of a query, or `undefined`            |
-| `db.all(sql, params)`           | `stmt.all(params)`        | All the rows of a query                             |
-| `db.iterate(sql, params)`       | `stmt.iterate(params)`    | An iterator of the rows, fetched one at a time      |
-|                                 | `stmt.columns()`          | The name, type, nullability, length, precision, scale and key of each column |
-|                                 | `stmt.parameters()`       | The type, nullability, length, precision and scale of each `?` |
-|                                 | `stmt.raw()`              | Each row is an array instead of an object           |
-| `db.info()`                     |                           | The version of vsql, and the file format of the database |
-| `db.close()`                    | `stmt.close()`            | Frees the connection or statement                   |
+| Connection                        | Statement                 |                                                     |
+|-----------------------------------|---------------------------|-----------------------------------------------------|
+| `db.prepare(sql)`                 |                           | Prepares a statement                                |
+| `db.run(sql, params)`             | `stmt.run(params)`        | Executes a statement, returns `{ changes }`         |
+| `db.get(sql, params)`             | `stmt.get(params)`        | The first row of a query, or `undefined`            |
+| `db.all(sql, params)`             | `stmt.all(params)`        | All the rows of a query                             |
+| `db.iterate(sql, params)`         | `stmt.iterate(params)`    | An iterator of the rows, fetched one at a time      |
+|                                   | `stmt.columns()`          | The name, type, nullability, length, precision, scale and key of each column |
+|                                   | `stmt.parameters()`       | The type, nullability, length, precision and scale of each `?` |
+|                                   | `stmt.raw()`              | Each row is an array instead of an object           |
+| `db.info()`                       |                           | The version of vsql, and the file format of the database |
+| `db.createFunction(sql, fn)`      |                           | Registers a custom function (see [Custom functions](#custom-functions)) |
+| `db.createVirtualTable(sql, fn)`  |                           | Registers a virtual table (see [Virtual tables](#virtual-tables)) |
+| `db.close()`                      | `stmt.close()`            | Frees the connection or statement                   |
 
 Each row is an object keyed by the column names, which vsql uppercases unless
 they're quoted (`SELECT x` is `{ X: ... }`). Use `stmt.raw()` when columns have
@@ -307,6 +309,101 @@ column. A timestamp is in ISO 8601, so one `WITH TIME ZONE` can be given to
 A `BIGINT` is a `number`, and a `RangeError` if it's out of the range that a
 number can hold exactly (±2<sup>53</sup> - 1). With
 `vsql.connect(..., { bigint: true })`, it's always a `bigint`.
+
+## Custom functions
+
+`db.createFunction(sql, fn)` registers a JavaScript function as an SQL function,
+until the connection is closed. `sql` is a `CREATE FUNCTION` statement whose
+body is `EXTERNAL`, which must have `LANGUAGE C` and `NO SQL` (the C function is
+the one in vsql-node that calls `fn`):
+
+```js
+db.createFunction(`CREATE FUNCTION no_pennies(amount DOUBLE PRECISION)
+  RETURNS DOUBLE PRECISION LANGUAGE C NO SQL EXTERNAL`, (amount) => {
+  if (amount === null) {
+    return null;
+  }
+  if (amount < 0) {
+    throw new vsql.VsqlError('22003', 'amount is negative');
+  }
+  return Math.round(amount / 0.05) * 0.05;
+});
+
+db.all('SELECT product_name, no_pennies(price) AS total FROM products');
+```
+
+Each argument is converted like a column of the parameter's type (see
+[Columns](#columns)), and the function is called even when an argument is `NULL`
+(which is `null`), unless it's `RETURNS NULL ON NULL INPUT`. It returns the
+result like a parameter (see [Parameters](#parameters)), which is cast to the
+return type (`undefined` is `NULL`). A `Date` is cast as the date or time (in
+UTC) of the return type, so a `Date` returned as a `DATE` is its day in UTC.
+
+To fail the statement with an SQLSTATE, the function throws a
+`new vsql.VsqlError(sqlstate, message)`. Anything else that it throws fails the
+statement with `38000` (external routine exception) and the error's message, as
+does a `VsqlError` with an SQLSTATE that isn't an error (a class of `00`, `01`
+or `02`). Either way, what it threw is the `cause` of the `VsqlError` that the
+statement throws:
+
+```js
+try {
+  db.get('VALUES no_pennies(-1.0)');
+} catch (e) {
+  e.sqlstate; // '22003'
+  e.message; // 'amount is negative (SQLSTATE 22003)'
+  e.cause; // the VsqlError that no_pennies threw
+}
+```
+
+A function with the same name and parameter types as one that already exists
+is an error `42723`, a `CREATE FUNCTION` that isn't valid (such as one without
+`LANGUAGE C` or `NO SQL`) is an error `42601`, and one that vsql doesn't support
+(such as `DETERMINISTIC`) is an error `0A000`. See
+[Custom Functions](https://vsql.readthedocs.io/en/latest/language-v.html#custom-functions)
+for which function is called when there's more than one with the same name.
+
+The function is called by vsql while the statement that uses it is running, so
+it can't use its own connection (which throws a `TypeError`), and it can't be
+`async`. It's only registered on that connection (it isn't stored in the
+database).
+
+## Virtual tables
+
+`db.createVirtualTable(sql, fn)` registers a virtual table, until the connection
+is closed. `sql` is a `CREATE VIRTUAL TABLE` statement, which only has the name
+of the table and the name and type of each column (a constraint or `DEFAULT` is
+an error `42601`). Each time the table is read (each time it's named in a
+statement), `fn` returns its rows (an array, or any iterable, such as a
+generator), each an array of the values of its columns, which are cast to the
+types of the columns like parameters (and a `Date` like the result of a
+[custom function](#custom-functions)):
+
+```js
+db.createVirtualTable(
+  'CREATE VIRTUAL TABLE produce (name VARCHAR(50), price NUMERIC(5, 2), organic BOOLEAN, picked DATE)',
+  () => [
+    ['Apple', '0.42', true, vsql.date('2026-11-20')],
+    ['Banana', '0.28', false, vsql.date('2026-11-25')],
+    ['Avocado', '1.67', true, null],
+  ],
+);
+
+db.all('SELECT name, price, picked FROM produce WHERE organic ORDER BY price');
+// [ { NAME: 'Apple', PRICE: '0.42', PICKED: '2026-11-20' },
+//   { NAME: 'Avocado', PRICE: '1.67', PICKED: null } ]
+```
+
+All of the rows are read when the table is read. A row with fewer values than
+there are columns has `NULL` for the rest, and one with more is an error
+`07009`. If `fn` throws, the statement fails like it does for a custom function
+(throw a `new vsql.VsqlError(sqlstate, message)` for an SQLSTATE other than
+`38000`). See
+[Virtual Tables](https://vsql.readthedocs.io/en/latest/language-v.html#virtual-tables)
+for the names that a virtual table can have.
+
+Like a custom function, `fn` can't use its own connection or be `async`, and the
+table is only registered on that connection.
 
 ## Errors
 

@@ -5,7 +5,7 @@
 //
 // When VSQL_NODE_FAULT is "name:n", the nth call (counting from when it was
 // set) to malloc, calloc, a Node-API function (except the ones that throw, or
-// read the last error) or a libvsql routine fails, and VSQL_NODE_FAULTED is
+// read or clear the last error or exception) or a libvsql routine fails, and VSQL_NODE_FAULTED is
 // set to "1". A Node-API function returns napi_generic_failure, a libvsql
 // routine returns SQL_ERROR (without calling it, so there's no diagnostic
 // record), and malloc and calloc return NULL. Each name:n is counted from 0
@@ -76,6 +76,7 @@ static int vsql_node_fault(void) {
 #define napi_get_value_int64(...) (vsql_node_fault() ? napi_generic_failure : napi_get_value_int64(__VA_ARGS__))
 #define napi_get_value_string_latin1(...) (vsql_node_fault() ? napi_generic_failure : napi_get_value_string_latin1(__VA_ARGS__))
 #define napi_get_value_string_utf8(...) (vsql_node_fault() ? napi_generic_failure : napi_get_value_string_utf8(__VA_ARGS__))
+#define napi_open_handle_scope(...) (vsql_node_fault() ? napi_generic_failure : napi_open_handle_scope(__VA_ARGS__))
 #define napi_set_element(...) (vsql_node_fault() ? napi_generic_failure : napi_set_element(__VA_ARGS__))
 #define napi_set_instance_data(...) (vsql_node_fault() ? napi_generic_failure : napi_set_instance_data(__VA_ARGS__))
 #define napi_set_named_property(...) (vsql_node_fault() ? napi_generic_failure : napi_set_named_property(__VA_ARGS__))
@@ -103,5 +104,14 @@ static int vsql_node_fault(void) {
 #define SQLRowCount(...) (vsql_node_fault() ? SQL_ERROR : SQLRowCount(__VA_ARGS__))
 #define SQLSetConnectAttr(...) (vsql_node_fault() ? SQL_ERROR : SQLSetConnectAttr(__VA_ARGS__))
 #define SQLStartTran(...) (vsql_node_fault() ? SQL_ERROR : SQLStartTran(__VA_ARGS__))
+
+#define VSQLAddRow(...) (vsql_node_fault() ? SQL_ERROR : VSQLAddRow(__VA_ARGS__))
+#define VSQLCreateFunction(...) (vsql_node_fault() ? SQL_ERROR : VSQLCreateFunction(__VA_ARGS__))
+#define VSQLCreateVirtualTable(...) (vsql_node_fault() ? SQL_ERROR : VSQLCreateVirtualTable(__VA_ARGS__))
+#define VSQLEndTable(...) (vsql_node_fault() ? SQL_ERROR : VSQLEndTable(__VA_ARGS__))
+#define VSQLGetArgument(...) (vsql_node_fault() ? SQL_ERROR : VSQLGetArgument(__VA_ARGS__))
+#define VSQLSetColumn(...) (vsql_node_fault() ? SQL_ERROR : VSQLSetColumn(__VA_ARGS__))
+#define VSQLSetError(...) (vsql_node_fault() ? SQL_ERROR : VSQLSetError(__VA_ARGS__))
+#define VSQLSetResult(...) (vsql_node_fault() ? SQL_ERROR : VSQLSetResult(__VA_ARGS__))
 
 #endif

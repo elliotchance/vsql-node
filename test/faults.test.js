@@ -83,6 +83,24 @@ function queries(options) {
       db.release('s');
     });
 
+    // A function with an argument of each kind (with long values that are
+    // read again), virtual tables, and the errors that they throw.
+    db.createFunction(`CREATE FUNCTION f(INTEGER, BIGINT, DOUBLE PRECISION, REAL, BOOLEAN,
+      VARCHAR(1000), VARBINARY(1000)) RETURNS VARCHAR(1000) LANGUAGE C NO SQL EXTERNAL`,
+    (...args) => args[5]);
+    db.createFunction('CREATE FUNCTION g() RETURNS INTEGER LANGUAGE C NO SQL EXTERNAL', () => {
+      throw new Error('g');
+    });
+    db.createVirtualTable('CREATE VIRTUAL TABLE v (a INTEGER, b VARCHAR(1000), c VARBINARY(1000))',
+      () => [[1, long, octets], [null, '', null]]);
+    db.createVirtualTable('CREATE VIRTUAL TABLE w (a INTEGER)', () => {
+      throw new Error('w');
+    });
+    db.all('VALUES f(1, 2, 1.5, CAST(2.5 AS REAL), TRUE, ?, ?)', [long, octets]);
+    db.all('SELECT * FROM v');
+    assert.throws(() => db.get('VALUES g()'), vsql.VsqlError);
+    assert.throws(() => db.all('SELECT * FROM w'), vsql.VsqlError);
+
     // An error, with its diagnostics, and a warning.
     assert.throws(() => db.run('INSERT INTO t (a) VALUES (12)'), vsql.VsqlError);
     db.all('SELECT SUM(b) FROM t');

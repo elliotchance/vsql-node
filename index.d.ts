@@ -215,6 +215,30 @@ export class Connection {
   /** The version of vsql and how it was built. */
   info(): Info;
 
+  /**
+   * Registers fn as an SQL function, until the connection is closed. sql is a
+   * CREATE FUNCTION statement with an EXTERNAL body, LANGUAGE C and NO SQL,
+   * such as "CREATE FUNCTION no_pennies(amount DOUBLE PRECISION) RETURNS
+   * DOUBLE PRECISION LANGUAGE C NO SQL EXTERNAL". fn is called with
+   * the arguments (each converted like a column of its type, or null), and
+   * returns the result (which is cast to the return type, like a parameter,
+   * except that a Date is the date or time in UTC of the return type).
+   * If it throws, the statement fails with the error's message and, for a
+   * VsqlError, its sqlstate (anything else is 38000), and the error is the
+   * cause of the VsqlError. fn can't use the
+   * connection, which throws a TypeError.
+   */
+  createFunction(sql: string, fn: (...args: Value[]) => Parameter): void;
+  /**
+   * Registers a virtual table, until the connection is closed. sql is
+   * a CREATE VIRTUAL TABLE statement, which only has the name of the table and
+   * the name and type of each column. Each time the table is read, fn returns its
+   * rows, each an array of the values of the columns (which are cast to the
+   * types of the columns, like parameters). If it throws, the statement fails
+   * like it does for a function.
+   */
+  createVirtualTable(sql: string, fn: () => Iterable<Parameter[]>): void;
+
   /** Closes the connection and its statements, rolling back a transaction. */
   close(): void;
   [Symbol.dispose](): void;
@@ -248,6 +272,12 @@ export class Statement<R = Row> {
 
 /** An error from vsql. */
 export class VsqlError extends Error {
+  /**
+   * An error with an SQLSTATE and message, such as for a custom function or
+   * virtual table to throw, which fails the statement that uses it with that
+   * SQLSTATE: `throw new vsql.VsqlError('22003', 'amount is negative')`.
+   */
+  constructor(sqlstate: string, message: string);
   readonly name: 'VsqlError';
   /** The SQLSTATE, such as "42P01". */
   readonly sqlstate: string;

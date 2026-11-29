@@ -58,6 +58,49 @@ test('isolationLevel is the isolation level of statements outside of a transacti
   }
 });
 
+test('isolationLevel is the isolation level of begin', (t) => {
+  const file = tempPath(t);
+  const a = vsql.connect(file);
+  const b = vsql.connect(file, { isolationLevel: 'SERIALIZABLE', lockTimeout: 0 });
+  try {
+    a.run('CREATE TABLE t (x INTEGER)');
+    a.begin({ isolationLevel: 'SERIALIZABLE' });
+    a.run('INSERT INTO t (x) VALUES (1)');
+
+    // A SERIALIZABLE transaction waits for a, while a READ COMMITTED one (the
+    // default without isolationLevel) doesn't.
+    assert.throws(() => b.begin(), { sqlstate: '40001' });
+    b.begin({ isolationLevel: 'READ COMMITTED' });
+    b.rollback();
+    a.rollback();
+    b.begin();
+    b.rollback();
+  } finally {
+    b.close();
+    a.close();
+  }
+});
+
+test('isolationLevel can be READ UNCOMMITTED', (t) => {
+  // Connecting to a new file (or :memory:) with READ UNCOMMITTED fails with
+  // 08001 (vsql#1947), so the file is created first.
+  const file = tempPath(t);
+  vsql.connect(file).close();
+
+  const db = vsql.connect(file, { isolationLevel: 'READ UNCOMMITTED' });
+  try {
+    assert.equal(defaultIsolation(db), 1);
+
+    // A READ UNCOMMITTED transaction must be READ ONLY.
+    assert.throws(() => db.begin(), { name: 'VsqlError' });
+    db.begin({ readOnly: true });
+    assert.deepEqual(db.get('VALUES 1'), { COL1: 1 });
+    db.commit();
+  } finally {
+    db.close();
+  }
+});
+
 test('the other options', () => {
   const db = vsql.connect(':memory:', {
     createIndexTimeout: 100, cacheSize: 0, pageSize: 1024, fullFsync: true,

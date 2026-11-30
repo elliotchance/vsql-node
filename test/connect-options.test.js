@@ -58,24 +58,29 @@ test('isolationLevel is the isolation level of statements outside of a transacti
   }
 });
 
-test('isolationLevel is the isolation level of begin', (t) => {
+test('begin is SERIALIZABLE, unless the connection has an isolationLevel', (t) => {
   const file = tempPath(t);
   const a = vsql.connect(file);
-  const b = vsql.connect(file, { isolationLevel: 'SERIALIZABLE', lockTimeout: 0 });
+  const b = vsql.connect(file, { lockTimeout: 0 });
+  const c = vsql.connect(file, { isolationLevel: 'READ COMMITTED', lockTimeout: 0 });
   try {
     a.run('CREATE TABLE t (x INTEGER)');
-    a.begin({ isolationLevel: 'SERIALIZABLE' });
+    a.begin();
     a.run('INSERT INTO t (x) VALUES (1)');
 
-    // A SERIALIZABLE transaction waits for a, while a READ COMMITTED one (the
-    // default without isolationLevel) doesn't.
+    // A SERIALIZABLE transaction (the default) waits for a, while a READ
+    // COMMITTED one doesn't.
     assert.throws(() => b.begin(), { sqlstate: '40001' });
     b.begin({ isolationLevel: 'READ COMMITTED' });
     b.rollback();
+    c.begin();
+    c.rollback();
+    assert.throws(() => c.begin({ isolationLevel: 'SERIALIZABLE' }), { sqlstate: '40001' });
     a.rollback();
     b.begin();
     b.rollback();
   } finally {
+    c.close();
     b.close();
     a.close();
   }

@@ -27,7 +27,7 @@ The database is the path of the file (it's created if it doesn't exist), or
 |----------------------|------------------|------------------------------------------------------|
 | `bigint`             | `false`          | A `BIGINT` column is a `bigint` (see [Columns](#columns)) |
 | `lockTimeout`        | `5000`           | How long (in milliseconds) a `SERIALIZABLE` statement or transaction waits for the other connections to the file, before `40001` (`0` fails straight away, see [API](#api)) |
-| `isolationLevel`     | `"SERIALIZABLE"` | The isolation level of a statement outside of a transaction, and of `db.begin()` (see [Transactions](#transactions)) |
+| `isolationLevel`     | `"SERIALIZABLE"` | The isolation level of a statement outside of a transaction, and of `db.begin()` and `db.transaction(fn)` (see [Transactions](#transactions)) |
 | `createIndexTimeout` | `60000`          | How long (in milliseconds) `CREATE INDEX` waits for the transactions that changed the table, before `55P03` |
 | `cacheSize`          | `2000`           | The number of pages of the file that are kept in memory |
 | `pageSize`           | `4096`           | The size of a page (17 to 65535 octets), only for `:memory:` and a new file |
@@ -50,9 +50,10 @@ This includes waiting for a lock: a `SERIALIZABLE` statement or transaction
 (see [Transactions](#transactions)) waits up to 5 seconds for the other
 connections to the file to finish their transactions, and the event loop is
 blocked while it waits. If the other connection is on the same thread, it
-can't finish, so the wait always fails with `40001` after 5 seconds. To fail
-straight away instead, connect with `{ lockTimeout: 0 }` (and retry later), or
-with `{ isolationLevel: 'READ COMMITTED' }`, which doesn't wait.
+can't finish, so the wait always fails with `40001` after 5 seconds. With one
+connection to the file, nothing waits. To fail straight away instead, connect
+with `{ lockTimeout: 0 }` (and retry later), or with
+`{ isolationLevel: 'READ COMMITTED' }`, which doesn't wait.
 
 Each call is one statement. More than one (`INSERT ...; INSERT ...`) is a
 syntax error (`42601`), although a `;` at the end is allowed. A `--` comment
@@ -205,24 +206,35 @@ a `TypeError` (rather than being committed one at a time), and so does
 
 `db.begin(options)` and `db.transaction(fn, options)` take `readOnly` (`false`
 by default) and `isolationLevel` (the connection's `isolationLevel`, or
-`"READ COMMITTED"` without one, or `"READ UNCOMMITTED"`, `"REPEATABLE READ"` or
-`"SERIALIZABLE"`). The names are
-case sensitive, so `'serializable'` is a `RangeError`:
+`"SERIALIZABLE"` without one, or `"READ UNCOMMITTED"`, `"READ COMMITTED"` or
+`"REPEATABLE READ"`). The names are case sensitive, so `'serializable'` is a
+`RangeError`:
 
 ```js
 db.transaction(() => report(), { readOnly: true, isolationLevel: 'SERIALIZABLE' });
 ```
 
 vsql runs `READ UNCOMMITTED` (which must be `readOnly`) as `READ COMMITTED`, and
-`REPEATABLE READ` as `SERIALIZABLE`. A statement outside of a transaction is
-`SERIALIZABLE` (vsql's default), unless the connection has another
-`isolationLevel` (`vsql.connect(file, { isolationLevel: 'READ COMMITTED' })`). A
-`SERIALIZABLE` transaction waits (up to 5 seconds, or the connection's
-`lockTimeout`) for the other connections to the file, while a `READ COMMITTED`
-one doesn't wait, and fails with `40001` if another transaction changed the same
-rows. Since a wait blocks the event loop (see [API](#api)), the default for
-`db.begin()` is `READ COMMITTED` instead of vsql's `SERIALIZABLE`, unless the
-connection has an `isolationLevel`.
+`REPEATABLE READ` as `SERIALIZABLE`. Transactions and the statements outside of
+them are `SERIALIZABLE` (vsql's default), unless the connection has another
+`isolationLevel` (`vsql.connect(file, { isolationLevel: 'READ COMMITTED' })`).
+
+vsql allows one `READ WRITE` `SERIALIZABLE` transaction on a file at a time, and
+the others wait (up to 5 seconds, or the connection's `lockTimeout`) before
+failing with `40001`. All the code on the event loop shares its connection, so
+with one connection nothing waits. A wait only happens when the app opens
+several connections to the same file (then a wait blocks the event loop, see
+[API](#api), and two connections on the same thread always time out), or
+another process uses the file with long transactions. Those apps can connect
+with `{ isolationLevel: 'READ COMMITTED' }`, which never waits, but its commit
+fails straight away with `40001` if a `SERIALIZABLE` transaction is changing the
+file (or another transaction changed the same rows), and should retry on
+`40001`.
+
+Since the connection is shared, an `await` between `db.begin()` and
+`db.commit()` lets other handlers' statements run in the open transaction (and
+be committed or rolled back with it). Prefer `db.transaction(fn)` with a
+synchronous `fn`.
 
 vsql has a bug ([vsql#1947](https://github.com/elliotchance/vsql/issues/1947))
 where connecting to a new file (or `:memory:`) with an `isolationLevel` of

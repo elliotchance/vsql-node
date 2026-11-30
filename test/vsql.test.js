@@ -24,8 +24,11 @@ function scalar(db, sql, params) {
   return Object.values(db.get(sql, params))[0];
 }
 
+// count is the number of rows of foo that have been committed. It's read with
+// READ COMMITTED, which doesn't wait for a transaction of another connection
+// (SERIALIZABLE would time out, since that connection is on this thread).
 function count(file) {
-  const other = vsql.connect(file);
+  const other = vsql.connect(file, { isolationLevel: 'READ COMMITTED' });
   try {
     return scalar(other, 'SELECT COUNT(*) FROM foo');
   } finally {

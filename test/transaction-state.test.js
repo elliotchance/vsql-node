@@ -17,10 +17,17 @@ function tempPath(t) {
   return path.join(dir, 'test.vsql');
 }
 
-// conflict makes b's transaction fail with a 40001 (which vsql rolls back),
-// after b inserted 50. a's transaction is committed.
+// readCommitted connects to file with READ COMMITTED transactions, which don't
+// wait for the other connections (SERIALIZABLE ones would time out, since both
+// connections are on this thread), so that they can conflict.
+function readCommitted(file) {
+  return vsql.connect(file, { isolationLevel: 'READ COMMITTED' });
+}
+
+// conflict makes b's transaction (READ COMMITTED) fail with a 40001 (which vsql
+// rolls back), after b inserted 50. a's transaction is committed.
 function conflict(file, b) {
-  const a = vsql.connect(file);
+  const a = readCommitted(file);
   try {
     a.begin();
     a.run('UPDATE t SET x = 100 WHERE x = 1');
@@ -54,7 +61,7 @@ function xs(file) {
 
 test('the transaction ends when vsql rolls it back', (t) => {
   const file = setup(t);
-  const b = vsql.connect(file);
+  const b = readCommitted(file);
   b.begin();
   const rows = b.prepare('SELECT x FROM t').iterate();
   conflict(file, b);
@@ -89,7 +96,7 @@ test('other errors only undo the statement', (t) => {
 
 test('statements after vsql rolls back the transaction of fn fail', (t) => {
   const file = setup(t);
-  const b = vsql.connect(file);
+  const b = readCommitted(file);
   assert.throws(() => b.transaction(() => {
     conflict(file, b);
     assert.throws(() => b.run('INSERT INTO t (x) VALUES (60)'), /rolled back by vsql/);
@@ -101,7 +108,7 @@ test('statements after vsql rolls back the transaction of fn fail', (t) => {
 
 test('the same in a nested transaction', (t) => {
   const file = setup(t);
-  const b = vsql.connect(file);
+  const b = readCommitted(file);
   assert.throws(() => b.transaction(() => {
     b.run('INSERT INTO t (x) VALUES (2)');
     b.transaction(() => conflict(file, b));

@@ -82,7 +82,7 @@ describe('createFunction', () => {
     });
 
     assert.deepEqual(db.get(`VALUES f(CAST(1 AS SMALLINT), 2, 3, 1.5, 2.5, 1.25, 1.5, TRUE,
-      'ab', ?, CAST('z' AS CLOB), X'0102', ?, CAST(X'03' AS BLOB), DATE '2026-11-28',
+      'ab', ?, 'z', X'0102', ?, X'03', DATE '2026-11-28',
       TIME '10:20:30.5', TIME '10:20:30+05:30', TIMESTAMP '2026-11-28 10:20:30.5',
       TIMESTAMP '2026-11-28 10:20:30+05:30')`,
     [long, octets]), { COL1: 19 });
@@ -241,6 +241,38 @@ describe('createFunction', () => {
     assert.deepEqual(db.get(`VALUES f(INTERVAL '1 02:03:04.5' DAY TO SECOND,
       INTERVAL '-1-02' YEAR TO MONTH)`), { COL1: '3:04' });
     assert.deepEqual(args, ['1 02:03:04.500000', '-1-02']);
+  });
+
+  test('returns an interval as a value or a literal', () => {
+    db.createFunction(create('v(x INTEGER) RETURNS INTERVAL DAY(3) TO SECOND(2)'),
+      () => '-3 04:05:06.5');
+    db.createFunction(create('l() RETURNS INTERVAL YEAR TO MONTH'),
+      () => "INTERVAL '1-2' YEAR TO MONTH");
+    db.createFunction(create('s(x INTERVAL SECOND(2, 3)) RETURNS INTERVAL SECOND(2, 3)'),
+      (x) => x);
+
+    assert.deepEqual(db.get("VALUES (v(1), l(), s(INTERVAL '12.345' SECOND(2, 3)), s(?))",
+      ['-1.5']), { COL1: '-3 04:05:06.50', COL2: '1-02', COL3: '12.345', COL4: '-1.500' });
+    db.createFunction(create('x() RETURNS INTERVAL YEAR'), () => 'one year');
+    throwsWith(() => db.get('VALUES x()'), '22006', 'invalid interval format');
+  });
+
+  test('is the interval example in the README', () => {
+    db.createFunction(`CREATE FUNCTION weeks(n INTEGER) RETURNS INTERVAL DAY(5)
+      LANGUAGE C NO SQL EXTERNAL`, (n) => `INTERVAL '${n * 7}' DAY`);
+    db.createFunction(`CREATE FUNCTION days(i INTERVAL DAY(5)) RETURNS INTEGER
+      LANGUAGE C NO SQL EXTERNAL`, (i) => Number(i));
+
+    assert.deepEqual(db.get('VALUES (weeks(3), days(weeks(3)))'), { COL1: '21', COL2: 21 });
+  });
+
+  test('passes a character string as a CLOB and a binary string as a BLOB', () => {
+    db.createFunction(create('c(x CLOB) RETURNS INTEGER'), (x) => x.length);
+    db.createFunction(create('b(x BLOB) RETURNS INTEGER'), (x) => x.length);
+
+    assert.deepEqual(db.get(`VALUES (c('abc'), c(CAST('ab' AS VARCHAR(10))), c(?),
+      b(X'0102'), b(?))`, ['abcd', Buffer.from([1, 2, 3])]),
+    { COL1: 3, COL2: 2, COL3: 4, COL4: 2, COL5: 3 });
   });
 
   test('fails the statement with the error that it throws', () => {

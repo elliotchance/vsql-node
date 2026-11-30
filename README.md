@@ -339,6 +339,22 @@ result like a parameter (see [Parameters](#parameters)), which is cast to the
 return type (`undefined` is `NULL`). A `Date` is cast as the date or time (in
 UTC) of the return type, so a `Date` returned as a `DATE` is its day in UTC.
 
+An interval argument is a string of its value (such as `"-3 04:05:06.500000"`
+for an `INTERVAL DAY TO SECOND`), and an interval result can be its value or its
+whole literal:
+
+```js
+db.createFunction(`CREATE FUNCTION weeks(n INTEGER) RETURNS INTERVAL DAY(5)
+  LANGUAGE C NO SQL EXTERNAL`, (n) => `INTERVAL '${n * 7}' DAY`);
+db.createFunction(`CREATE FUNCTION days(i INTERVAL DAY(5)) RETURNS INTEGER
+  LANGUAGE C NO SQL EXTERNAL`, (i) => Number(i));
+
+db.get('VALUES (weeks(3), days(weeks(3)))'); // { COL1: '21', COL2: 21 }
+```
+
+A `CLOB` parameter takes any character string, and a `BLOB` parameter any
+binary string.
+
 To fail the statement with an SQLSTATE, the function throws a
 `new vsql.VsqlError(sqlstate, message)`. Anything else that it throws fails the
 statement with `38000` (external routine exception) and the error's message, as

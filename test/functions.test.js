@@ -71,6 +71,8 @@ describe('createFunction', () => {
     const long = 'é'.repeat(300);
     const octets = Buffer.alloc(300, 7);
     let args;
+    // Each argument is cast to its parameter type, so TIME(3) is 10:20:30.500 and
+    // TIMESTAMP WITH TIME ZONE has 6 digits of fractional seconds (vsql#2092).
     // A DECFLOAT without a precision has a precision of 0 (vsql#1946).
     db.createFunction(create(`f(SMALLINT, a INTEGER, "b" BIGINT, c REAL, DOUBLE PRECISION, d NUMERIC(5, 2),
       DECFLOAT(34), BOOLEAN, e CHARACTER(2), VARCHAR(1000), CLOB, BINARY(2), x VARBINARY(1000),
@@ -87,8 +89,8 @@ describe('createFunction', () => {
       TIMESTAMP '2026-11-28 10:20:30+05:30')`,
     [long, octets]), { COL1: 19 });
     assert.deepEqual(args, [1, 2, 3, 1.5, 2.5, '1.25', '1.5', true, 'ab', long, 'z',
-      Buffer.from([1, 2]), octets, Buffer.from([3]), '2026-11-28', '10:20:30.5',
-      '10:20:30+05:30', '2026-11-28T10:20:30.5', '2026-11-28T10:20:30+05:30']);
+      Buffer.from([1, 2]), octets, Buffer.from([3]), '2026-11-28', '10:20:30.500',
+      '10:20:30+05:30', '2026-11-28T10:20:30.500', '2026-11-28T10:20:30.000000+05:30']);
   });
 
   test('converts a NULL argument of each kind to null', () => {
@@ -240,7 +242,8 @@ describe('createFunction', () => {
 
     assert.deepEqual(db.get(`VALUES f(INTERVAL '1 02:03:04.5' DAY TO SECOND,
       INTERVAL '-1-02' YEAR TO MONTH)`), { COL1: '3:04' });
-    assert.deepEqual(args, ['1 02:03:04.500000', '-1-02']);
+    // The argument is cast to INTERVAL DAY(3) TO SECOND(2) (vsql#2092).
+    assert.deepEqual(args, ['1 02:03:04.50', '-1-02']);
   });
 
   test('returns an interval as a value or a literal', () => {

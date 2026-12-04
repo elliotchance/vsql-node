@@ -305,6 +305,7 @@ back as it is.
 | `CHARACTER`, `VARCHAR`, `CLOB`      | `string`                               |
 | `BINARY`, `VARBINARY`, `BLOB`       | `Buffer`                               |
 | `BOOLEAN`                           | `boolean`                              |
+| `JSON`                              | `string`, such as `'{"a":[1,2]}'`      |
 | `DATE`                              | `string`, such as `"2024-01-02"`       |
 | `TIME`                              | `string`, such as `"15:04:05.123456"`  |
 | `TIME WITH TIME ZONE`               | `string`, such as `"15:04:05+05:30"`   |

@@ -70,6 +70,11 @@ describe('with a connection to a new in-memory database', () => {
     ["CAST(X'' AS VARBINARY(4))", Buffer.alloc(0), 'BINARY VARYING'],
     ["CAST(X'01' AS BLOB)", Buffer.from([1]), 'BINARY LARGE OBJECT'],
     ["CAST('héllo' AS CLOB)", 'héllo', 'CHARACTER LARGE OBJECT'],
+    [`JSON('{"a": [1, 2]}')`, '{"a":[1,2]}', 'JSON'],
+    ["JSON('[1, \"x\", true]')", '[1,"x",true]', 'JSON'],
+    ["JSON('null')", 'null', 'JSON'],
+    ['JSON(CAST(NULL AS VARCHAR(10)))', null, 'JSON'],
+    ['CAST(NULL AS JSON)', null, 'JSON'],
     ["INTERVAL '1-02' YEAR TO MONTH", '1-02', 'INTERVAL YEAR TO MONTH'],
     ["INTERVAL -'1-02' YEAR TO MONTH", '-1-02', 'INTERVAL YEAR TO MONTH'],
     ["INTERVAL '5' DAY", '5', 'INTERVAL DAY'],
@@ -89,6 +94,20 @@ describe('with a connection to a new in-memory database', () => {
       stmt.close();
     });
   }
+
+  test('a JSON column is its JSON text', () => {
+    db.run('CREATE TABLE docs (id INTEGER, j JSON)');
+    db.run(`INSERT INTO docs VALUES (1, JSON('{"a": [1, 2]}'))`);
+    db.run(`INSERT INTO docs VALUES (2, JSON('null'))`);
+    db.run('INSERT INTO docs VALUES (3, NULL)');
+
+    const stmt = db.prepare('SELECT j FROM docs ORDER BY id');
+    assert.deepEqual(stmt.columns(), [
+      { name: 'J', type: 'JSON', nullable: true, length: null, precision: null, scale: null, key: null },
+    ]);
+    assert.deepEqual(stmt.all(), [{ J: '{"a":[1,2]}' }, { J: 'null' }, { J: null }]);
+    stmt.close();
+  });
 
   test('a timestamp with a time zone can be parsed by Date', () => {
     const ts = scalar(db, "VALUES TIMESTAMP '2022-01-02 15:04:05.123+05:30'");

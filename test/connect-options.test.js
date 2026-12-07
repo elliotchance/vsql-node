@@ -87,23 +87,34 @@ test('begin is SERIALIZABLE, unless the connection has an isolationLevel', (t) =
 });
 
 test('isolationLevel can be READ UNCOMMITTED', (t) => {
-  // Connecting to a new file (or :memory:) with READ UNCOMMITTED fails with
-  // 08001 (vsql#1947), so the file is created first.
+  // A new file and :memory: can both be opened with READ UNCOMMITTED.
+  for (const file of [tempPath(t), ':memory:']) {
+    const db = vsql.connect(file, { isolationLevel: 'READ UNCOMMITTED' });
+    try {
+      assert.equal(defaultIsolation(db), 1);
+
+      // A READ UNCOMMITTED transaction must be READ ONLY, so a write fails.
+      assert.throws(() => db.run('CREATE TABLE t (x INTEGER)'), { name: 'VsqlError' });
+      assert.throws(() => db.begin(), { name: 'VsqlError' });
+      db.begin({ readOnly: true });
+      assert.deepEqual(db.get('VALUES 1'), { COL1: 1 });
+      db.commit();
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('a path can be longer than 128 bytes', (t) => {
   const file = tempPath(t);
-  vsql.connect(file).close();
-
-  const db = vsql.connect(file, { isolationLevel: 'READ UNCOMMITTED' });
+  const long = path.join(path.dirname(file), 'x'.repeat(150) + '.vsql');
+  const db = vsql.connect(long);
   try {
-    assert.equal(defaultIsolation(db), 1);
-
-    // A READ UNCOMMITTED transaction must be READ ONLY.
-    assert.throws(() => db.begin(), { name: 'VsqlError' });
-    db.begin({ readOnly: true });
-    assert.deepEqual(db.get('VALUES 1'), { COL1: 1 });
-    db.commit();
+    db.run('CREATE TABLE t (x INTEGER)');
   } finally {
     db.close();
   }
+  assert.ok(fs.existsSync(long));
 });
 
 test('the other options', () => {

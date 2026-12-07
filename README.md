@@ -236,10 +236,6 @@ Since the connection is shared, an `await` between `db.begin()` and
 be committed or rolled back with it). Prefer `db.transaction(fn)` with a
 synchronous `fn`.
 
-vsql has a bug ([vsql#1947](https://github.com/elliotchance/vsql/issues/1947))
-where connecting to a new file (or `:memory:`) with an `isolationLevel` of
-`"READ UNCOMMITTED"` fails with `08001`, so the file must already exist.
-
 ## Parameters
 
 Parameters are `?`, given as an array. Each JavaScript type is sent as an SQL
